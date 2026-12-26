@@ -152,4 +152,97 @@ void main() {
     await expectLater(failed.events, emitsError(isA<SseConnectionException>()));
     await failed.dispose();
   });
+
+  group('SseConnectionState stream', () {
+    test('emits connecting then connected on a successful first connection',
+        () async {
+      final bodyController = StreamController<List<int>>();
+      final client = MockClient((_) async {
+        return http.StreamedResponse(bodyController.stream, 200);
+      });
+
+      final sse = SseClient(
+        uri: Uri.parse('https://example.test/events'),
+        client: client,
+      );
+
+      final states = <SseConnectionState>[];
+      final sub = sse.connectionState.listen(states.add);
+
+      await Future<void>.delayed(Duration.zero);
+
+      expect(states, containsAllInOrder([
+        SseConnectionState.connecting,
+        SseConnectionState.connected,
+      ]));
+
+      await sub.cancel();
+      await sse.dispose();
+      await bodyController.close();
+    });
+
+    test(
+        'emits reconnecting after connection drops then connected on recovery',
+        () async {
+      var attempt = 0;
+      final secondController = StreamController<List<int>>();
+
+      final client = MockClient((_) async {
+        attempt++;
+        if (attempt == 1) {
+          // First attempt: empty stream triggers immediate reconnect
+          return http.StreamedResponse(
+            const Stream<List<int>>.empty(),
+            200,
+          );
+        }
+        return http.StreamedResponse(secondController.stream, 200);
+      });
+
+      final sse = SseClient(
+        uri: Uri.parse('https://example.test/events'),
+        client: client,
+        initialReconnectDelay: Duration.zero,
+        maxReconnectDelay: Duration.zero,
+      );
+
+      final states = <SseConnectionState>[];
+      final sub = sse.connectionState.listen(states.add);
+
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+
+      expect(states, containsAllInOrder([
+        SseConnectionState.connecting,
+        SseConnectionState.connected,
+        SseConnectionState.reconnecting,
+        SseConnectionState.connected,
+      ]));
+
+      await sub.cancel();
+      await sse.dispose();
+      await secondController.close();
+    });
+
+    test('emits closed when dispose is called', () async {
+      final bodyController = StreamController<List<int>>();
+      final client = MockClient((_) async {
+        return http.StreamedResponse(bodyController.stream, 200);
+      });
+
+      final sse = SseClient(
+        uri: Uri.parse('https://example.test/events'),
+        client: client,
+      );
+
+      final states = <SseConnectionState>[];
+      final sub = sse.connectionState.listen(states.add);
+
+      await Future<void>.delayed(Duration.zero);
+      await sse.dispose();
+      await bodyController.close();
+
+      expect(states.last, equals(SseConnectionState.closed));
+      await sub.cancel();
+    });
+  });
 }

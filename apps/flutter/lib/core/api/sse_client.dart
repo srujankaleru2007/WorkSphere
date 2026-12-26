@@ -3,6 +3,21 @@ import 'dart:convert';
 
 import 'package:http/http.dart' as http;
 
+/// The four lifecycle states of an [SseClient] connection.
+enum SseConnectionState {
+  /// Initial HTTP request is in-flight.
+  connecting,
+
+  /// HTTP 200 received; body subscription is active.
+  connected,
+
+  /// Connection dropped; a backoff delay is in progress before the next attempt.
+  reconnecting,
+
+  /// [SseClient.dispose] has been called; no further connections will be made.
+  closed,
+}
+
 class SseEvent {
   const SseEvent({required this.event, required this.data, this.id});
 
@@ -11,38 +26,79 @@ class SseEvent {
   final String? id;
 }
 
+/// Thrown into [SseClient.events] when the server returns a non-2xx status or
+/// a heartbeat timeout elapses without a byte being received.
+class SseConnectionException implements Exception {
+  const SseConnectionException(this.message);
+
+  final String message;
+
+  @override
+  String toString() => 'SseConnectionException: $message';
+}
+
 /// Owns the HTTP connection, body subscription, heartbeat timer, and
 /// reconnect timer for an SSE stream. The owner must call [dispose] from its
 /// widget's dispose method.
 class SseClient {
   SseClient({
     required this.uri,
-    http.Client? httpClient,
+    http.Client? client,
     this.initialReconnectDelay = const Duration(seconds: 1),
     this.maxReconnectDelay = const Duration(seconds: 30),
-  }) : _httpClient = httpClient ?? http.Client();
+    this.heartbeatTimeout,
+  }) : _httpClient = client ?? http.Client() {
+    _initEvents();
+    _connect();
+  }
 
   final Uri uri;
   final Duration initialReconnectDelay;
   final Duration maxReconnectDelay;
+  final Duration? heartbeatTimeout;
   final http.Client _httpClient;
-  final StreamController<SseEvent> _events =
-      StreamController<SseEvent>.broadcast();
 
-  StreamSubscription<String>? _bodySubscription;
+  late final StreamController<SseEvent> _events;
+  final StreamController<SseConnectionState> _stateController =
+      StreamController<SseConnectionState>.broadcast();
+
+  void _initEvents() {
+    _events = StreamController<SseEvent>(
+      onCancel: () => unawaited(dispose()),
+    );
+  }
+
+  StreamSubscription<SseEvent>? _bodySubscription;
   Timer? _reconnectTimer;
+  Timer? _heartbeatTimer;
   int _reconnectAttempt = 0;
   String? _lastEventId;
   bool _disposed = false;
-  bool _connecting = false;
 
+  SseConnectionState _state = SseConnectionState.connecting;
+
+  /// Broadcast stream of parsed SSE events.
   Stream<SseEvent> get events => _events.stream;
+
+  /// Broadcast stream of connection lifecycle state changes.
+  Stream<SseConnectionState> get connectionState => _stateController.stream;
+
+  /// The last event id received from the server, used for reconnect resumption.
   String? get lastEventId => _lastEventId;
+
+  /// Whether [dispose] has been called.
   bool get isDisposed => _disposed;
 
-  void connect() {
-    if (_disposed || _connecting || _reconnectTimer != null) return;
-    _connecting = true;
+  void _setState(SseConnectionState next) {
+    if (_disposed && next != SseConnectionState.closed) return;
+    if (_state == next) return;
+    _state = next;
+    if (!_stateController.isClosed) _stateController.add(next);
+  }
+
+  void _connect() {
+    if (_disposed || _reconnectTimer != null) return;
+    _setState(SseConnectionState.connecting);
     unawaited(_openConnection());
   }
 
@@ -55,17 +111,25 @@ class SseClient {
       if (_lastEventId != null) {
         request.headers['Last-Event-ID'] = _lastEventId!;
       }
+
       final response = await _httpClient.send(request);
+
       if (_disposed) {
         await response.stream.drain<void>();
         return;
       }
+
       if (response.statusCode < 200 || response.statusCode >= 300) {
         await response.stream.drain<void>();
-        throw StateError('SSE request failed with HTTP ${response.statusCode}.');
+        throw SseConnectionException(
+          'SSE request failed with HTTP ${response.statusCode}.',
+        );
       }
 
       _reconnectAttempt = 0;
+      _setState(SseConnectionState.connected);
+      _resetHeartbeat();
+
       _bodySubscription = _parse(response.stream).listen(
         _onEvent,
         onError: _onConnectionFailure,
@@ -74,9 +138,26 @@ class SseClient {
       );
     } catch (error, stackTrace) {
       _onConnectionFailure(error, stackTrace);
-    } finally {
-      _connecting = false;
     }
+  }
+
+  void _resetHeartbeat() {
+    _heartbeatTimer?.cancel();
+    final timeout = heartbeatTimeout;
+    if (timeout == null) return;
+    _heartbeatTimer = Timer(timeout, () {
+      if (_disposed) return;
+      _heartbeatTimer = null;
+      _onConnectionFailure(
+        const SseConnectionException('Heartbeat timeout: no data received.'),
+        StackTrace.current,
+      );
+    });
+  }
+
+  void _cancelHeartbeat() {
+    _heartbeatTimer?.cancel();
+    _heartbeatTimer = null;
   }
 
   Stream<SseEvent> _parse(Stream<List<int>> bytes) async* {
@@ -98,7 +179,9 @@ class SseClient {
       pending.add(event);
     }
 
-    await for (final line in utf8.decoder.bind(bytes).transform(const LineSplitter())) {
+    await for (final line
+        in utf8.decoder.bind(bytes).transform(const LineSplitter())) {
+      _resetHeartbeat();
       if (line.isEmpty) {
         dispatch();
         while (pending.isNotEmpty) yield pending.removeAt(0);
@@ -123,15 +206,17 @@ class SseClient {
   void _onEvent(SseEvent event) {
     if (_disposed) return;
     if (event.id != null && event.id!.isNotEmpty) _lastEventId = event.id;
-    _events.add(event);
+    if (!_events.isClosed) _events.add(event);
   }
 
   void _onConnectionClosed() {
+    _cancelHeartbeat();
     _bodySubscription = null;
-    _scheduleReconnect();
+    if (!_disposed) _scheduleReconnect();
   }
 
   void _onConnectionFailure(Object error, [StackTrace? stackTrace]) {
+    _cancelHeartbeat();
     if (_disposed) return;
     _bodySubscription = null;
     if (!_events.isClosed) _events.addError(error, stackTrace ?? StackTrace.current);
@@ -140,6 +225,7 @@ class SseClient {
 
   void _scheduleReconnect() {
     if (_disposed || _reconnectTimer != null) return;
+    _setState(SseConnectionState.reconnecting);
     final exponent = _reconnectAttempt.clamp(0, 30).toInt();
     final delay = Duration(
       microseconds: (initialReconnectDelay.inMicroseconds * (1 << exponent))
@@ -149,19 +235,21 @@ class SseClient {
     _reconnectAttempt++;
     _reconnectTimer = Timer(delay, () {
       _reconnectTimer = null;
-      if (!_disposed) connect();
+      if (!_disposed) _connect();
     });
   }
 
   Future<void> dispose() async {
     if (_disposed) return;
     _disposed = true;
+    _cancelHeartbeat();
     _reconnectTimer?.cancel();
     _reconnectTimer = null;
     await _bodySubscription?.cancel();
     _bodySubscription = null;
-    _connecting = false;
+    _setState(SseConnectionState.closed);
     _httpClient.close();
     await _events.close();
+    await _stateController.close();
   }
 }
